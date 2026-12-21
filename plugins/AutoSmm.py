@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import configparser
 import html
 import json
 import logging
@@ -12,9 +13,11 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import requests
 import telebot
+from bs4 import BeautifulSoup
 from telebot import types
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from FunPayAPI.common.enums import OrderStatuses
 from FunPayAPI.types import MessageTypes
 from FunPayAPI.updater.events import NewMessageEvent, NewOrderEvent
 from locales.localizer import Localizer
@@ -29,10 +32,10 @@ _ = localizer.translate
 
 LOGGER_PREFIX = "AutoSmm Plugin"
 NAME = "AUTOSMM"
-VERSION = "1.2.0"
-CREDITS = "@StockHostBot (patched for FPC 0.1.18+ & TwiBoost)"
+VERSION = "1.3.0"
+CREDITS = "@StockHostBot (patched for FPC 0.1.18+ & TwiBoost + AutoTicket)"
 UUID = "7aa412ab-0840-455d-9513-6f51bf83d43b"
-DESCRIPTION = "Автоматическая накрутка SMM через API v2 (TwiBoost и аналоги) с автопроверкой минималок и рефиллом."
+DESCRIPTION = "Автоматическая накрутка SMM через API v2 (TwiBoost) + авто-напоминания и авто-тикеты в поддержку FunPay."
 SETTINGS_PAGE = False
 
 PLUGIN_DIR = f"storage/plugins/{UUID}"
@@ -40,8 +43,12 @@ ORDERS_FILE = f"{PLUGIN_DIR}/orders.json"
 PAYORDERS_FILE = f"{PLUGIN_DIR}/payorders.json"
 SETTINGS_FILE = f"{PLUGIN_DIR}/settings.json"
 CASHLIST_FILE = f"{PLUGIN_DIR}/cashlist.json"
+COMPLETED_FILE = f"{PLUGIN_DIR}/completed_orders.json"
 
 POLL_SERVICE_IDS = {2812}  # TwiBoost TG Polls (requires answer_number)
+TICKET_DELAY_CHOICES = [1, 6, 12, 24, 48]
+COMPLETED_MSG_RE = re.compile(r"заказ\s+#?([A-Z0-9]{8})\s+выполнен", flags=re.IGNORECASE)
+ORDER_ID_RE = re.compile(r"#([A-Z0-9]{8})")
 
 _FILE_LOCK = threading.RLock()
 _CHECKER_STARTED = False
@@ -62,6 +69,10 @@ DEFAULT_SETTINGS = {
     "set_auto_refill": False,
     "set_tg_private": True,
     "set_recreated_order": False,
+    "set_auto_ticket": True,
+    "auto_ticket_delay_hours": 24,
+    "set_confirm_reminder": True,
+    "support_phpsessid": "",
 }
 
 
@@ -111,6 +122,49 @@ def load_cashlist() -> dict:
 
 def save_cashlist(orders: dict) -> None:
     _write_json(CASHLIST_FILE, orders)
+
+
+def load_completed_orders() -> dict:
+    return _read_json(COMPLETED_FILE, dict)
+
+
+def save_completed_orders(data: dict) -> None:
+    _write_json(COMPLETED_FILE, data)
+
+
+def register_completed_order(order_id: str, chat_id: str | int, buyer: str = "") -> None:
+    oid = str(order_id).lstrip("#").strip().upper()
+    if not oid:
+        return
+    with _FILE_LOCK:
+        completed = load_completed_orders()
+        if oid in completed:
+            return
+        completed[oid] = {
+            "order_id": oid,
+            "chat_id": chat_id,
+            "buyer": str(buyer or ""),
+            "completed_at": time.time(),
+            "reminded": False,
+            "ticket_sent": False,
+            "ticket_id": "",
+            "ticket_sent_at": 0.0,
+            "retry_count": 0,
+            "next_retry_at": 0.0,
+        }
+        save_completed_orders(completed)
+        logger.info(f"[{LOGGER_PREFIX}] Заказ #{oid} поставлен на таймер авто-тикета.")
+
+
+def remove_completed_order(order_id: str) -> None:
+    oid = str(order_id).lstrip("#").strip().upper()
+    if not oid:
+        return
+    with _FILE_LOCK:
+        completed = load_completed_orders()
+        if oid in completed:
+            completed.pop(oid, None)
+            save_completed_orders(completed)
 
 
 def load_settings() -> dict:
@@ -526,10 +580,10 @@ def send_welcome_message(c: Cardinal, order: Dict) -> None:
         extra_poll_hint = "\n🗳️ Для опроса укажите ссылку и номер варианта ответа через пробел (например: ссылка 1)."
 
     welcome_text = (
-        f"💜 Благодарим за оплату заказа #{order['OrderID']}!\n\n"
-        f"📋 Лот: {order['Order']}\n"
-        f"🔢 Количество: {order['Amount']} шт.\n"
-        f"💰 Сумма: {order['OrderPrice']} {order['OrderCurrency']}\n\n"
+        f"📌 Благодарим за оплату заказа #{order['OrderID']}!\n\n"
+        f"🔴 Лот: {order['Order']}\n"
+        f"🔴 Количество: {order['Amount']} шт.\n"
+        f"🔴 Сумма: {order['OrderPrice']} {order['OrderCurrency']}\n\n"
         f"🔗 Отправьте в этот чат прямую ссылку на нужный объект (канал, пост, профиль, видео, историю или стрим)."
         f"{extra_poll_hint}\n"
         f"⚠️ Убедитесь, что аккаунт / канал / видео открыты. Отправьте ссылку одним сообщением 👇"
@@ -612,7 +666,7 @@ def bind_to_new_order(c: Cardinal, e: NewOrderEvent) -> None:
                         f"❌ Минимальный заказ для этого лота — от {min_qty} шт., а вы оплатили {total_amount} шт.\n"
                         + (
                             "💸 Средства автоматически возвращены. Пожалуйста, оформите заказ от "
-                            f"{min_qty} шт. 💜"
+                            f"{min_qty} шт. 📌"
                             if refunded
                             else "Пожалуйста, напишите в чат для оформления возврата или докупите недостающее количество."
                         )
@@ -768,29 +822,83 @@ def confirm_order(c: Cardinal, order: Dict, decision: str) -> None:
     remove_payorder_by_id(str(order["OrderID"]))
 
 
+def _is_system_or_service_message(msg) -> bool:
+    """Возвращает True для любых системных сообщений FunPay, ботов, автоответов и сотрудников."""
+    if getattr(msg, "type", MessageTypes.NON_SYSTEM) != MessageTypes.NON_SYSTEM:
+        return True
+
+    author_id = getattr(msg, "author_id", None)
+    if author_id is None or author_id == 0:
+        return True
+
+    author_name = (getattr(msg, "author", None) or "").strip().lower()
+    if author_name == "funpay":
+        return True
+
+    if (
+        getattr(msg, "by_bot", False)
+        or getattr(msg, "by_vertex", False)
+        or getattr(msg, "is_employee", False)
+        or getattr(msg, "is_support", False)
+        or getattr(msg, "is_moderation", False)
+        or getattr(msg, "is_arbitration", False)
+        or getattr(msg, "is_autoreply", False)
+    ):
+        return True
+
+    raw_html = getattr(msg, "html", "") or ""
+    if 'role="alert"' in raw_html or "role='alert'" in raw_html:
+        return True
+
+    return False
+
+
 def msg_hook(c: Cardinal, e: NewMessageEvent) -> None:
     msg = e.message
     message_text = (msg.text or "").strip()
     chat_name = msg.chat_name or ""
+    is_system_author = getattr(msg, "author_id", None) in (None, 0) or (
+        (getattr(msg, "author", None) or "").strip().lower() == "funpay"
+    )
 
-    # System refund cleanup
-    if "вернул деньги покупателю" in message_text.lower() or msg.type in (
+    # Системная очистка при возврате или подтверждении заказа
+    if msg.type in (
         MessageTypes.REFUND,
         MessageTypes.REFUND_BY_ADMIN,
+        MessageTypes.ORDER_CONFIRMED,
+        MessageTypes.ORDER_CONFIRMED_BY_ADMIN,
+    ) or (
+        is_system_author
+        and (
+            "вернул деньги покупателю" in message_text.lower()
+            or "has refunded the buyer" in message_text.lower()
+            or "подтвердил успешное выполнение заказа" in message_text.lower()
+            or "has confirmed that order" in message_text.lower()
+        )
     ):
-        orders_data = load_payorders()
-        order = find_order_by_buyer(orders_data, chat_name)
-        if order:
-            remove_payorder_by_id(str(order["OrderID"]))
+        for oid_match in ORDER_ID_RE.findall(message_text):
+            remove_completed_order(oid_match)
+        if msg.type in (MessageTypes.REFUND, MessageTypes.REFUND_BY_ADMIN) or (
+            "вернул деньги покупателю" in message_text.lower()
+            or "has refunded the buyer" in message_text.lower()
+        ):
+            orders_data = load_payorders()
+            order = find_order_by_buyer(orders_data, chat_name)
+            if order:
+                remove_payorder_by_id(str(order["OrderID"]))
         return
 
-    if msg.type != MessageTypes.NON_SYSTEM:
+    # Триггер авто-тикета на наше сообщение «✅ Заказ #XXXX выполнен!» (от бота или продавца)
+    if message_text and (msg.author_id == c.account.id or getattr(msg, "by_bot", False)):
+        m_done = COMPLETED_MSG_RE.search(message_text)
+        if m_done:
+            register_completed_order(m_done.group(1), msg.chat_id, chat_name)
+
+    # Игнорируем любые системные сообщения FunPay (Discord, оповещения, саппорт, модерацию, ботов и т.д.)
+    if _is_system_or_service_message(msg) or not message_text:
         return
 
-    if msg.author_id == c.account.id or not message_text:
-        return
-
-    # Buyer chat commands: #статус / #инфо / #рефилл
+    # Chat commands: #статус / #инфо / #рефилл (работают и для покупателя, и для продавца)
     parts = message_text.split()
     cmd = parts[0].lower()
     if len(parts) >= 2 and parts[1].isdigit() and cmd in ("#статус", "#инфо", "#рефилл"):
@@ -833,6 +941,10 @@ def msg_hook(c: Cardinal, e: NewMessageEvent) -> None:
                 )
             return
 
+    # Обычные сообщения самого продавца игнорируем, чтобы бот не просил ссылку у нас самих
+    if msg.author_id == c.account.id:
+        return
+
     # Pending order flow (link & +/- confirmation)
     orders_data = load_payorders()
     order = find_order_by_buyer(orders_data, chat_name)
@@ -861,8 +973,293 @@ def msg_hook(c: Cardinal, e: NewMessageEvent) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Background status poller
+# FunPay Support AutoTicket client (SSO via golden_key, zero spam)
 # ---------------------------------------------------------------------------
+
+class FunPaySupportClient:
+    SUPPORT_CREATE_URL = "https://support.funpay.com/tickets/create/1"
+    SUPPORT_NEW_URL = "https://support.funpay.com/tickets/new/1"
+    SSO_URL = "https://funpay.com/support/sso?return_to=%2Ftickets%2Fnew"
+    DEFAULT_UA = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    )
+
+    @classmethod
+    def _get_golden_key(cls, c: Cardinal) -> str:
+        gk = getattr(c.account, "golden_key", "") or ""
+        if len(gk) >= 20:
+            return gk
+        try:
+            cfg = configparser.ConfigParser(delimiters=(":", "="), interpolation=None)
+            cfg.read("configs/_main.cfg", encoding="utf-8")
+            return cfg.get("FunPay", "golden_key", fallback="").strip()
+        except Exception:
+            return ""
+
+    @classmethod
+    def _make_session(cls, c: Cardinal) -> Tuple[requests.Session, str]:
+        sess = requests.Session()
+        proxy = getattr(c.account, "proxy", None)
+        if isinstance(proxy, dict) and proxy:
+            sess.proxies.update(proxy)
+        ua = getattr(c.account, "user_agent", None) or cls.DEFAULT_UA
+        return sess, ua
+
+    @classmethod
+    def _extract_phpsessid(cls, c: Cardinal, sess: requests.Session, ua: str) -> str:
+        gk = cls._get_golden_key(c)
+        if len(gk) < 20:
+            raise RuntimeError("Не найден действительный golden_key для SSO поддержки FunPay.")
+
+        sess.cookies.clear()
+        sess.headers.clear()
+        sess.headers.update({
+            "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "accept-language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            "referer": "https://funpay.com/",
+            "user-agent": ua,
+        })
+        sess.cookies.set("golden_key", gk, domain="funpay.com")
+
+        resp = sess.get(cls.SSO_URL, allow_redirects=False, timeout=20)
+        if resp.status_code != 302:
+            raise RuntimeError(f"FunPay SSO вернул статус {resp.status_code}")
+
+        loc = resp.headers.get("Location", "")
+        if "jwt=" not in loc:
+            raise RuntimeError("JWT-токен не найден в ответе FunPay SSO")
+        jwt_token = loc.split("jwt=", 1)[1].split("&", 1)[0]
+
+        access_url = f"https://support.funpay.com/access/jwt?jwt={jwt_token}&return_to=%2Ftickets%2Fnew"
+        resp2 = sess.get(access_url, allow_redirects=False, timeout=20)
+        if resp2.status_code not in (200, 302):
+            raise RuntimeError(f"support.funpay.com JWT вернул статус {resp2.status_code}")
+
+        phpsessid = ""
+        for ck in sess.cookies:
+            if ck.name == "PHPSESSID" and "support.funpay.com" in (ck.domain or ""):
+                phpsessid = ck.value
+                break
+        if not phpsessid:
+            phpsessid = sess.cookies.get("PHPSESSID", "")
+        if not phpsessid:
+            raise RuntimeError("Не удалось получить cookie PHPSESSID от support.funpay.com")
+
+        s = load_settings()
+        s["support_phpsessid"] = phpsessid
+        save_settings(s)
+        return phpsessid
+
+    @classmethod
+    def _extract_csrf(cls, html_text: str) -> str:
+        soup = BeautifulSoup(html_text, "html.parser")
+        tok_input = soup.find("input", {"id": "ticket__token"})
+        if tok_input and tok_input.get("value"):
+            return str(tok_input["value"])
+        tok_attr = soup.find(attrs={"data-csrf-token": True})
+        if tok_attr and tok_attr.get("data-csrf-token"):
+            return str(tok_attr["data-csrf-token"])
+        m = re.search(r'"csrfToken"\s*:\s*"([^"]+)"', html_text)
+        return m.group(1) if m else ""
+
+    @classmethod
+    def send_confirm_ticket(cls, c: Cardinal, order_id: str, custom_text: Optional[str] = None) -> Tuple[bool, str]:
+        oid = str(order_id).lstrip("#").strip().upper()
+        if not oid:
+            return False, "Пустой ID заказа"
+
+        sess, ua = cls._make_session(c)
+        s = load_settings()
+        phpsessid = (s.get("support_phpsessid") or "").strip()
+
+        for attempt in range(2):
+            try:
+                if not phpsessid or attempt > 0:
+                    phpsessid = cls._extract_phpsessid(c, sess, ua)
+
+                sess.headers.update({
+                    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "user-agent": ua,
+                    "cookie": f"PHPSESSID={phpsessid}",
+                })
+                page_resp = sess.get(cls.SUPPORT_NEW_URL, timeout=20, allow_redirects=True)
+                if page_resp.status_code in (401, 403) or "/login" in page_resp.url:
+                    phpsessid = ""
+                    continue
+                page_resp.raise_for_status()
+
+                csrf = cls._extract_csrf(page_resp.text)
+                if not csrf:
+                    phpsessid = ""
+                    continue
+
+                delay_h = int(s.get("auto_ticket_delay_hours", 24) or 24)
+                body = custom_text or (
+                    f"Здравствуйте! Заказ #{oid} был полностью выполнен (уведомление о выполнении "
+                    f"отправлено покупателю в чате более {delay_h} ч. назад), но покупатель забыл "
+                    f"подтвердить выполнение. Пожалуйста, подтвердите заказ #{oid}."
+                )
+                payload = {
+                    "ticket[fields][1]": c.account.username or "",
+                    "ticket[fields][2]": oid,
+                    "ticket[fields][3]": "2",
+                    "ticket[fields][5]": "201",
+                    "ticket[comment][body_html]": f'<p dir="auto">{html.escape(body)}</p>',
+                    "ticket[comment][attachments]": "",
+                    "ticket[_token]": csrf,
+                    "ticket[submit]": "Отправить",
+                }
+                post_headers = {
+                    "accept": "application/json, text/javascript, */*; q=0.01",
+                    "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+                    "origin": "https://support.funpay.com",
+                    "referer": cls.SUPPORT_NEW_URL,
+                    "user-agent": ua,
+                    "x-requested-with": "XMLHttpRequest",
+                    "cookie": f"PHPSESSID={phpsessid}",
+                }
+                post_resp = sess.post(cls.SUPPORT_CREATE_URL, headers=post_headers, data=payload, timeout=20)
+                if post_resp.status_code in (401, 403):
+                    phpsessid = ""
+                    continue
+                post_resp.raise_for_status()
+
+                # Проверяем ответ (JSON или редирект на /tickets/<id>)
+                ticket_id = ""
+                if "/tickets/" in post_resp.url and "/create" not in post_resp.url and "/new" not in post_resp.url:
+                    ticket_id = post_resp.url.rstrip("/").split("/")[-1]
+                else:
+                    try:
+                        j = post_resp.json()
+                        if isinstance(j, dict):
+                            if j.get("error") or j.get("errors"):
+                                return False, f"Поддержка вернула ошибку: {j.get('error') or j.get('errors')}"
+                            ticket_id = str(j.get("ticket_id") or j.get("id") or j.get("url") or "OK")
+                    except ValueError:
+                        m_tid = re.search(r"/tickets/(\d+)", post_resp.text)
+                        ticket_id = m_tid.group(1) if m_tid else "OK"
+
+                logger.info(f"[{LOGGER_PREFIX}] Тикет в поддержку отправлен по заказу #{oid} (ID: {ticket_id})")
+                return True, ticket_id or "OK"
+            except Exception as ex:
+                logger.error(f"[{LOGGER_PREFIX}] Ошибка отправки тикета #{oid} (попытка {attempt + 1}): {ex}")
+                if attempt == 1:
+                    return False, str(ex)
+                phpsessid = ""
+        return False, "Не удалось авторизоваться на support.funpay.com"
+
+
+# ---------------------------------------------------------------------------
+# Background status poller & AutoTicket scheduler
+# ---------------------------------------------------------------------------
+
+def process_completed_tickets(c: Cardinal) -> None:
+    completed = load_completed_orders()
+    if not completed:
+        return
+
+    settings = load_settings()
+    auto_ticket_on = bool(settings.get("set_auto_ticket", True))
+    reminder_on = bool(settings.get("set_confirm_reminder", True))
+    delay_hours = max(1, int(settings.get("auto_ticket_delay_hours", 24) or 24))
+    delay_sec = delay_hours * 3600
+    reminder_sec = min(delay_sec / 2.0, 12 * 3600)
+    now = time.time()
+
+    updated = {}
+    changed = False
+
+    for oid, entry in completed.items():
+        # Удаляем старые уже отправленные записи старше 7 дней
+        if entry.get("ticket_sent"):
+            sent_at = float(entry.get("ticket_sent_at") or entry.get("completed_at") or 0)
+            if now - sent_at < 7 * 86400:
+                updated[oid] = entry
+            else:
+                changed = True
+            continue
+
+        completed_at = float(entry.get("completed_at") or now)
+        elapsed = now - completed_at
+        need_remind = reminder_on and (not entry.get("reminded")) and elapsed >= reminder_sec
+        need_ticket = (
+            auto_ticket_on
+            and elapsed >= delay_sec
+            and int(entry.get("retry_count", 0)) < 3
+            and now >= float(entry.get("next_retry_at", 0))
+        )
+
+        if not (need_remind or need_ticket):
+            updated[oid] = entry
+            continue
+
+        # Проверяем актуальный статус заказа на FunPay
+        try:
+            fp_order = c.account.get_order(oid)
+            status = getattr(fp_order, "status", None)
+        except Exception as ex:
+            logger.warning(f"[{LOGGER_PREFIX}] Не удалось проверить статус #{oid} для авто-тикета: {ex}")
+            updated[oid] = entry
+            continue
+
+        if status != OrderStatuses.PAID:
+            logger.info(f"[{LOGGER_PREFIX}] Заказ #{oid} уже не в статусе PAID ({status}), убираю из очереди тикетов.")
+            changed = True
+            continue
+
+        new_entry = dict(entry)
+
+        if need_remind and not need_ticket:
+            chat_id = new_entry.get("chat_id") or getattr(fp_order, "chat_id", "")
+            buyer = new_entry.get("buyer") or getattr(fp_order, "buyer_username", "")
+            if chat_id:
+                try:
+                    c.send_message(
+                        chat_id,
+                        (
+                            f"📌 Напоминание: ваш заказ #{oid} уже полностью выполнен!\n"
+                            f"Пожалуйста, подтвердите выполнение на странице заказа https://funpay.com/orders/{oid}/ "
+                            f"— будем рады отзыву 🔴"
+                        ),
+                        chat_name=buyer,
+                    )
+                    new_entry["reminded"] = True
+                    changed = True
+                except Exception as ex:
+                    logger.warning(f"[{LOGGER_PREFIX}] Ошибка отправки напоминания #{oid}: {ex}")
+
+        if need_ticket:
+            ok, res_info = FunPaySupportClient.send_confirm_ticket(c, oid)
+            if ok:
+                new_entry["ticket_sent"] = True
+                new_entry["ticket_id"] = str(res_info)
+                new_entry["ticket_sent_at"] = now
+                changed = True
+                _notify_admins(
+                    c,
+                    f"📬 <b>Авто-тикет отправлен в поддержку FunPay!</b>\n"
+                    f"🆔 Заказ: <code>#{html.escape(oid)}</code>\n"
+                    f"🎫 Тикет: <code>{html.escape(str(res_info))}</code>\n"
+                    f"⏱ Прошло после выполнения: <b>{int(elapsed // 3600)} ч.</b>",
+                )
+            else:
+                retries = int(new_entry.get("retry_count", 0)) + 1
+                new_entry["retry_count"] = retries
+                new_entry["next_retry_at"] = now + 3600
+                changed = True
+                if retries == 1 or retries >= 3:
+                    _notify_admins(
+                        c,
+                        f"⚠️ <b>Не удалось отправить авто-тикет по заказу #{html.escape(oid)}</b> "
+                        f"(попытка {retries}/3):\n<code>{html.escape(str(res_info))}</code>",
+                    )
+
+        updated[oid] = new_entry
+
+    if changed:
+        save_completed_orders(updated)
+
 
 def checkbox(cardinal: Cardinal) -> None:
     global _CHECKER_STARTED
@@ -875,6 +1272,7 @@ def checkbox(cardinal: Cardinal) -> None:
 
 
 def process_orders(c: Cardinal) -> None:
+    last_ticket_check = 0.0
     while True:
         try:
             orders = load_orders()
@@ -922,12 +1320,13 @@ def process_orders(c: Cardinal) -> None:
                             (
                                 f"✅ Заказ #{info['order_id']} выполнен!\n"
                                 f"Пожалуйста, перейдите на страницу заказа https://funpay.com/orders/{info['order_id']}/ "
-                                f"и подтвердите выполнение. Будем рады отзыву 💜"
+                                f"и подтвердите выполнение. Будем рады отзыву 📌"
                             ),
                             chat_name=info.get("buyer"),
                         )
                     except Exception as ex:
                         logger.error(f"[{LOGGER_PREFIX}] Ошибка отправки завершения #{info['order_id']}: {ex}")
+                    register_completed_order(str(info["order_id"]), info.get("chat_id", ""), info.get("buyer", ""))
                     updated_orders.pop(smm_id, None)
 
                 for smm_id, info in to_cancel:
@@ -986,6 +1385,11 @@ def process_orders(c: Cardinal) -> None:
                     updated_orders.pop(smm_id, None)
 
                 save_orders(updated_orders)
+
+            # Проверяем таймеры авто-напоминаний и авто-тикетов раз в 5 минут
+            if time.time() - last_ticket_check >= 300:
+                last_ticket_check = time.time()
+                process_completed_tickets(c)
         except Exception as ex:
             logger.error(f"[{LOGGER_PREFIX}] Ошибка в цикле process_orders: {ex}", exc_info=True)
 
@@ -1020,9 +1424,47 @@ def init_commands(cardinal: Cardinal, *args) -> None:
             InlineKeyboardButton("🧾 Ожидают ссылку", callback_data="pay_orders"),
             InlineKeyboardButton("📋 Активные в SMM", callback_data="active_orders"),
         )
+        kb.add(InlineKeyboardButton("📬 Авто-тикеты в поддержку", callback_data="autoticket_menu"))
         kb.add(InlineKeyboardButton("🛠 Переключатели", callback_data="set_usersm_settings"))
         kb.add(InlineKeyboardButton("💰 Баланс SMM и FunPay", callback_data="autosmm_balance_btn"))
         kb.add(InlineKeyboardButton("📖 Инструкция", callback_data="instructions_autosmm"))
+        return kb
+
+    def autoticket_text() -> str:
+        s = load_settings()
+        completed = load_completed_orders()
+        pending_cnt = sum(1 for v in completed.values() if not v.get("ticket_sent"))
+        sent_cnt = sum(1 for v in completed.values() if v.get("ticket_sent"))
+        delay_h = int(s.get("auto_ticket_delay_hours", 24) or 24)
+        return (
+            f"📬 <b>Авто-тикеты в поддержку FunPay</b>\n\n"
+            f"• Авто-тикеты: <b>{'🟢 Вкл' if s.get('set_auto_ticket', True) else '🔴 Выкл'}</b>\n"
+            f"• Задержка после «✅ Заказ выполнен!»: <b>{delay_h} ч.</b>\n"
+            f"• Мягкое напоминание в чат: <b>{'🟢 Вкл' if s.get('set_confirm_reminder', True) else '🔴 Выкл'}</b>\n\n"
+            f"⏳ На таймере: <b>{pending_cnt}</b> | 📨 Тикетов отправлено: <b>{sent_cnt}</b>\n\n"
+            f"<i>Бот автоматически ловит сообщение «✅ Заказ #XXXX выполнен!», ждёт {delay_h} ч. и, "
+            f"если покупатель не подтвердил заказ, шлёт строго 1 тикет в поддержку FunPay (0% спама).</i>"
+        )
+
+    def autoticket_keyboard() -> InlineKeyboardMarkup:
+        s = load_settings()
+        delay_h = int(s.get("auto_ticket_delay_hours", 24) or 24)
+        kb = InlineKeyboardMarkup(row_width=1)
+        kb.add(InlineKeyboardButton(
+            f"{'🟢' if s.get('set_auto_ticket', True) else '🔴'} Авто-тикеты в поддержку",
+            callback_data="toggle_auto_ticket",
+        ))
+        kb.add(InlineKeyboardButton(
+            f"⏱ Задержка: {delay_h} ч. (нажми чтобы сменить)",
+            callback_data="cycle_ticket_delay",
+        ))
+        kb.add(InlineKeyboardButton(
+            f"{'🟢' if s.get('set_confirm_reminder', True) else '🔴'} Напоминание покупателю в чат",
+            callback_data="toggle_confirm_reminder",
+        ))
+        kb.add(InlineKeyboardButton("⏳ Очередь на таймере", callback_data="ticket_queue"))
+        kb.add(InlineKeyboardButton("📨 Отправить тикет вручную по ID", callback_data="manual_ticket_prompt"))
+        kb.add(InlineKeyboardButton("⬅️ Назад", callback_data="set_back_butt"))
         return kb
 
     def toggles_keyboard() -> InlineKeyboardMarkup:
@@ -1048,14 +1490,20 @@ def init_commands(cardinal: Cardinal, *args) -> None:
     def header_text() -> str:
         url1, key1 = get_api_credentials("API_1")
         url2, key2 = get_api_credentials("API_2")
+        s = load_settings()
+        completed = load_completed_orders()
+        ticket_pending = sum(1 for v in completed.values() if not v.get("ticket_sent"))
         return (
             f"🚀 <b>{NAME}</b> <code>v{VERSION}</code>\n\n"
             f"⚙️ <b>Панель управления AutoSmm</b>\n"
             f"• API 1 (<code>ID:</code>): <code>{html.escape(url1 or 'не задан')}</code> | "
             f"{'🔐 ключ задан' if key1 else '⚠️ ключ не задан'}\n"
             f"• API 2 (<code>ID2:</code>): <code>{html.escape(url2 or 'не задан')}</code> | "
-            f"{'🔐 ключ задан' if key2 else 'не задан'}\n\n"
-            f"📦 Ожидают ссылку: <b>{len(load_payorders())}</b> | В работе: <b>{len(load_orders())}</b>"
+            f"{'🔐 ключ задан' if key2 else 'не задан'}\n"
+            f"• Авто-тикеты: {'🟢 Вкл' if s.get('set_auto_ticket', True) else '🔴 Выкл'} "
+            f"({int(s.get('auto_ticket_delay_hours', 24) or 24)}ч)\n\n"
+            f"📦 Ожидают ссылку: <b>{len(load_payorders())}</b> | В работе: <b>{len(load_orders())}</b> | "
+            f"На тикет: <b>{ticket_pending}</b>"
         )
 
     def send_settings_cmd(m: types.Message) -> None:
@@ -1189,6 +1637,84 @@ def init_commands(cardinal: Cardinal, *args) -> None:
                     )
                 txt = "\n".join(chunks)
             bot.send_message(call.message.chat.id, txt, reply_markup=kb, parse_mode="HTML")
+        elif data == "autoticket_menu":
+            bot.edit_message_text(
+                autoticket_text(),
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=autoticket_keyboard(),
+                parse_mode="HTML",
+            )
+        elif data == "toggle_auto_ticket":
+            s = load_settings()
+            s["set_auto_ticket"] = not s.get("set_auto_ticket", True)
+            save_settings(s)
+            bot.edit_message_text(
+                autoticket_text(),
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=autoticket_keyboard(),
+                parse_mode="HTML",
+            )
+        elif data == "toggle_confirm_reminder":
+            s = load_settings()
+            s["set_confirm_reminder"] = not s.get("set_confirm_reminder", True)
+            save_settings(s)
+            bot.edit_message_text(
+                autoticket_text(),
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=autoticket_keyboard(),
+                parse_mode="HTML",
+            )
+        elif data == "cycle_ticket_delay":
+            s = load_settings()
+            cur_h = int(s.get("auto_ticket_delay_hours", 24) or 24)
+            next_idx = (TICKET_DELAY_CHOICES.index(cur_h) + 1) % len(TICKET_DELAY_CHOICES) if cur_h in TICKET_DELAY_CHOICES else 3
+            s["auto_ticket_delay_hours"] = TICKET_DELAY_CHOICES[next_idx]
+            save_settings(s)
+            bot.edit_message_text(
+                autoticket_text(),
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=autoticket_keyboard(),
+                parse_mode="HTML",
+            )
+        elif data == "ticket_queue":
+            kb = InlineKeyboardMarkup().add(InlineKeyboardButton("⬅️ Назад", callback_data="delete_back_butt"))
+            completed = load_completed_orders()
+            s = load_settings()
+            delay_sec = max(1, int(s.get("auto_ticket_delay_hours", 24) or 24)) * 3600
+            now = time.time()
+            pending = [(oid, v) for oid, v in completed.items() if not v.get("ticket_sent")]
+            if not pending:
+                txt = "⏳ Заказов на таймере авто-тикета сейчас нет."
+            else:
+                chunks = ["⏳ <b>Заказы на таймере авто-тикета:</b>\n"]
+                for oid, v in pending[:15]:
+                    rem_h = max(0.0, (delay_sec - (now - float(v.get("completed_at") or now))) / 3600.0)
+                    rem_flag = "🔔 напомнили" if v.get("reminded") else "🕒 ждёт"
+                    chunks.append(
+                        f"🆔 <code>#{html.escape(oid)}</code> | 👤 {html.escape(str(v.get('buyer') or '-'))} | "
+                        f"{rem_flag} | до тикета: <b>{rem_h:.1f}ч</b>"
+                    )
+                txt = "\n".join(chunks)
+            bot.send_message(call.message.chat.id, txt, reply_markup=kb, parse_mode="HTML")
+        elif data == "manual_ticket_prompt":
+            kb = InlineKeyboardMarkup().add(InlineKeyboardButton("❌ Отмена", callback_data="delete_back_butt"))
+            msg = bot.send_message(
+                call.message.chat.id,
+                "📨 <b>Отправка тикета в поддержку FunPay</b>\n\n"
+                "Отправьте ID заказа (например: <code>AZR6TR7M</code> или <code>#AZR6TR7M</code>):",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            tg.set_state(
+                chat_id=call.message.chat.id,
+                message_id=msg.id,
+                user_id=call.from_user.id,
+                state="manual_ticket_order_id",
+            )
         bot.answer_callback_query(call.id)
 
     state_to_key = {
@@ -1200,9 +1726,47 @@ def init_commands(cardinal: Cardinal, *args) -> None:
 
     def handle_text_input(message: telebot.types.Message) -> None:
         state_data = tg.get_state(message.chat.id, message.from_user.id)
-        if not state_data or state_data.get("state") not in state_to_key:
+        if not state_data:
             return
-        cfg_key, label = state_to_key[state_data["state"]]
+        st_name = state_data.get("state")
+        if st_name == "manual_ticket_order_id":
+            raw_oid = (message.text or "").strip().lstrip("#").upper()
+            tg.clear_state(message.chat.id, message.from_user.id, del_msg=True)
+            if not re.fullmatch(r"[A-Z0-9]{8}", raw_oid):
+                bot.send_message(
+                    message.chat.id,
+                    "❌ Неверный формат ID заказа. Ожидается 8 символов (например <code>AZR6TR7M</code>).",
+                    parse_mode="HTML",
+                )
+                return
+            bot.send_message(message.chat.id, f"⏳ Отправляю тикет в поддержку по заказу <code>#{raw_oid}</code>...", parse_mode="HTML")
+            ok, info = FunPaySupportClient.send_confirm_ticket(cardinal, raw_oid)
+            if ok:
+                with _FILE_LOCK:
+                    completed = load_completed_orders()
+                    entry = completed.get(raw_oid, {"order_id": raw_oid, "chat_id": "", "buyer": "", "completed_at": time.time(), "reminded": True})
+                    entry["ticket_sent"] = True
+                    entry["ticket_id"] = str(info)
+                    entry["ticket_sent_at"] = time.time()
+                    completed[raw_oid] = entry
+                    save_completed_orders(completed)
+                bot.send_message(
+                    message.chat.id,
+                    f"✅ Тикет в поддержку FunPay отправлен по заказу <code>#{raw_oid}</code>!\n"
+                    f"🎫 Тикет: <code>{html.escape(str(info))}</code>",
+                    parse_mode="HTML",
+                )
+            else:
+                bot.send_message(
+                    message.chat.id,
+                    f"❌ Не удалось отправить тикет по <code>#{raw_oid}</code>:\n<code>{html.escape(str(info))}</code>",
+                    parse_mode="HTML",
+                )
+            return
+
+        if st_name not in state_to_key:
+            return
+        cfg_key, label = state_to_key[st_name]
         val = (message.text or "").strip()
         s = load_settings()
         s[cfg_key] = val
@@ -1226,12 +1790,19 @@ def init_commands(cardinal: Cardinal, *args) -> None:
         "pay_orders",
         "active_orders",
         "delete_back_butt",
+        "autoticket_menu",
+        "toggle_auto_ticket",
+        "toggle_confirm_reminder",
+        "cycle_ticket_delay",
+        "ticket_queue",
+        "manual_ticket_prompt",
     })
+    all_states = set(state_to_key.keys()) | {"manual_ticket_order_id"}
     tg.cbq_handler(edit_cb, lambda c: c.data in all_cbs)
     tg.cbq_handler(send_instructions, lambda c: c.data == "instructions_autosmm")
     tg.msg_handler(
         handle_text_input,
-        func=lambda m: any(tg.check_state(m.chat.id, m.from_user.id, st) for st in state_to_key),
+        func=lambda m: any(tg.check_state(m.chat.id, m.from_user.id, st) for st in all_states),
     )
     tg.msg_handler(send_settings_cmd, commands=["autosmm"])
     tg.msg_handler(send_balance_cmd, commands=["check_balance"])
