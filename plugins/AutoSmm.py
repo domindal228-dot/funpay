@@ -32,10 +32,10 @@ _ = localizer.translate
 
 LOGGER_PREFIX = "AutoSmm Plugin"
 NAME = "AUTOSMM"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 CREDITS = "@StockHostBot (patched for FPC 0.1.18+ & TwiBoost + AutoTicket)"
 UUID = "7aa412ab-0840-455d-9513-6f51bf83d43b"
-DESCRIPTION = "Автоматическая накрутка SMM через API v2 (TwiBoost) + авто-напоминания и авто-тикеты в поддержку FunPay."
+DESCRIPTION = "Автоматическая накрутка SMM через API v2 (TwiBoost) + авто-тикеты и ежечасное обновление лотов."
 SETTINGS_PAGE = False
 
 PLUGIN_DIR = f"storage/plugins/{UUID}"
@@ -47,12 +47,14 @@ COMPLETED_FILE = f"{PLUGIN_DIR}/completed_orders.json"
 
 POLL_SERVICE_IDS = {2812}  # TwiBoost TG Polls (requires answer_number)
 TICKET_DELAY_CHOICES = [1, 6, 12, 24, 48]
+LOT_SYNC_INTERVAL = 3600  # Проверка новых лотов и категорий раз в 1 час
 COMPLETED_MSG_RE = re.compile(r"заказ\s+#?([A-Z0-9]{8})\s+выполнен", flags=re.IGNORECASE)
 ORDER_ID_RE = re.compile(r"#([A-Z0-9]{8})")
 
 _FILE_LOCK = threading.RLock()
 _CHECKER_STARTED = False
 _CHECKER_LOCK = threading.Lock()
+_RAISE_LOOP_ACTIVE = False
 
 DEFAULT_SETTINGS = {
     "api_url": "https://twiboost.com/api/v2",
@@ -72,6 +74,7 @@ DEFAULT_SETTINGS = {
     "set_auto_ticket": True,
     "auto_ticket_delay_hours": 24,
     "set_confirm_reminder": True,
+    "set_auto_sync_lots": True,
     "support_phpsessid": "",
 }
 
@@ -1261,18 +1264,111 @@ def process_completed_tickets(c: Cardinal) -> None:
         save_completed_orders(updated)
 
 
+def sync_profile_lots_and_raise(c: Cardinal) -> None:
+    """Раз в час подтягивает новые лоты/категории профиля и запускает автоподнятие, если оно не стартовало при 0 лотах."""
+    global _RAISE_LOOP_ACTIVE
+    settings = load_settings()
+    if not settings.get("set_auto_sync_lots", True):
+        return
+    if getattr(c, "account_paused", False):
+        return
+
+    try:
+        old_profile = getattr(c, "curr_profile", None) or getattr(c, "profile", None)
+        old_lots = old_profile.get_lots() if old_profile else []
+        old_lot_ids = {lot.id for lot in old_lots}
+        old_cat_ids = {
+            subcat.category.id
+            for subcat in (old_profile.get_sorted_lots(2).keys() if old_profile else [])
+            if getattr(subcat, "category", None)
+        }
+
+        fresh_profile = c.account.get_user(c.account.id)
+        if not fresh_profile:
+            return
+
+        new_lots = fresh_profile.get_lots()
+        new_lot_ids = {lot.id for lot in new_lots}
+        new_subcats = fresh_profile.get_sorted_lots(2)
+        new_cat_ids = {
+            subcat.category.id
+            for subcat in new_subcats.keys()
+            if getattr(subcat, "category", None)
+        }
+
+        # Обновляем профили Cardinal (основной + для поднятия + для TG-панели)
+        c.profile = fresh_profile
+        c.curr_profile = fresh_profile
+        c.tg_profile = fresh_profile
+        c.lots_ids = [lot.id for lot in new_lots]
+        c.last_telegram_lots_update = datetime.now()
+
+        if new_lot_ids == old_lot_ids and new_cat_ids == old_cat_ids:
+            return
+
+        logger.info(
+            f"[{LOGGER_PREFIX}] Автообновление профиля: лотов {len(old_lot_ids)} -> {len(new_lot_ids)}, "
+            f"категорий {len(old_cat_ids)} -> {len(new_cat_ids)}."
+        )
+
+        # Случай 1: при старте бота было 0 лотов и поток lots_raise_loop не запустился — запускаем его сейчас!
+        if new_lots and not _RAISE_LOOP_ACTIVE:
+            _RAISE_LOOP_ACTIVE = True
+            threading.Thread(target=c.lots_raise_loop, daemon=True, name="AutoSmmRaiseLoop").start()
+            logger.info(f"[{LOGGER_PREFIX}] Обнаружены новые лоты после пустого старта — цикл автоподнятия запущен!")
+            _notify_admins(
+                c,
+                f"🔄 <b>Обнаружены новые лоты ({len(new_lot_ids)} шт., категорий: {len(new_cat_ids)})!</b>\n"
+                f"Цикл автоподнятия автоматически запущен 🚀",
+            )
+            return
+
+        # Случай 2: цикл уже работал, но добавились новые категории — поднимаем новые категории сразу
+        added_cats = new_cat_ids - old_cat_ids
+        if added_cats and c.MAIN_CFG["FunPay"].getboolean("autoRaise", fallback=False):
+            for subcat in new_subcats.keys():
+                cat = getattr(subcat, "category", None)
+                if not cat or cat.id not in added_cats:
+                    continue
+                if hasattr(c, "raise_time") and c.raise_time.get(cat.id, 0) > time.time():
+                    continue
+                try:
+                    wait_t = c.account.raise_lots(cat.id)
+                    if hasattr(c, "raise_time"):
+                        c.raise_time[cat.id] = time.time() + (wait_t or 300) + 1
+                    logger.info(f"[{LOGGER_PREFIX}] Поднял новую категорию «{cat.name}» после автообновления лотов.")
+                    time.sleep(3)
+                except Exception as rex:
+                    wait_t = getattr(rex, "wait_time", None)
+                    if wait_t and hasattr(c, "raise_time"):
+                        c.raise_time[cat.id] = time.time() + wait_t + 1
+                    logger.warning(f"[{LOGGER_PREFIX}] Не удалось сразу поднять новую категорию «{cat.name}»: {rex}")
+
+        if len(new_lot_ids) != len(old_lot_ids) or added_cats:
+            _notify_admins(
+                c,
+                f"🔄 <b>Автообновление лотов (1ч):</b> было <b>{len(old_lot_ids)}</b> ➔ стало <b>{len(new_lot_ids)}</b> "
+                f"(категорий: <b>{len(new_cat_ids)}</b>).",
+            )
+    except Exception as ex:
+        logger.warning(f"[{LOGGER_PREFIX}] Ошибка ежечасного автообновления лотов: {ex}")
+
+
 def checkbox(cardinal: Cardinal) -> None:
-    global _CHECKER_STARTED
+    global _CHECKER_STARTED, _RAISE_LOOP_ACTIVE
     with _CHECKER_LOCK:
         if _CHECKER_STARTED:
             return
         _CHECKER_STARTED = True
+        prof = getattr(cardinal, "profile", None)
+        _RAISE_LOOP_ACTIVE = bool(prof and prof.get_lots())
     t = threading.Thread(target=process_orders, args=(cardinal,), daemon=True, name="AutoSmmChecker")
     t.start()
 
 
 def process_orders(c: Cardinal) -> None:
     last_ticket_check = 0.0
+    last_lot_sync = time.time()
     while True:
         try:
             orders = load_orders()
@@ -1390,6 +1486,11 @@ def process_orders(c: Cardinal) -> None:
             if time.time() - last_ticket_check >= 300:
                 last_ticket_check = time.time()
                 process_completed_tickets(c)
+
+            # Раз в час проверяем появление новых лотов/категорий и при необходимости запускаем автоподнятие
+            if time.time() - last_lot_sync >= LOT_SYNC_INTERVAL:
+                last_lot_sync = time.time()
+                sync_profile_lots_and_raise(c)
         except Exception as ex:
             logger.error(f"[{LOGGER_PREFIX}] Ошибка в цикле process_orders: {ex}", exc_info=True)
 
@@ -1479,6 +1580,7 @@ def init_commands(cardinal: Cardinal, *args) -> None:
             ("set_start_mess", "Сообщение при старте FPC", "🟢", "🔴"),
             ("set_tg_private", "Инвайт/приват ссылки TG", "🟢", "🔴"),
             ("set_recreated_order", "Автопересоздание Partial", "🟢", "🔴"),
+            ("set_auto_sync_lots", "Автопроверка новых лотов (1ч)", "🟢", "🔴"),
         ]
         kb = InlineKeyboardMarkup(row_width=1)
         for key, label, on_ico, off_ico in items:
@@ -1545,6 +1647,7 @@ def init_commands(cardinal: Cardinal, *args) -> None:
         "set_start_mess",
         "set_tg_private",
         "set_recreated_order",
+        "set_auto_sync_lots",
     }
 
     prompt_map = {
